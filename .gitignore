@@ -1,0 +1,30 @@
+# 构建产物
+build/
+build2/
+ci_build/
+ci_dist/
+installer/
+installer_ci/
+release/
+dist/
+*.build/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+
+# 崩溃报告与临时文件
+nuitka-crash-report.xml
+*.log
+*.tmp
+
+# 本地驱动包 (体积大, 不入库; 用户按 README 自行下载)
+drivers/*.zip
+drivers/Quectel_LTE*5G_Windows_USB_Driver_V2.2.4/
+
+# IDE
+.vscode/
+.idea/

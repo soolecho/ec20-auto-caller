@@ -1,0 +1,347 @@
+"""
+EC20 AT 串口控制模块
+负责: 打开串口、发送 AT 命令、拨号、检测接通/对方挂断、挂断。
+所有耗时操作都避免阻塞主线程; 通话状态以 AT+CLCC 轮询为准, URC 作为辅助。
+"""
+
+import queue
+import re
+import threading
+import time
+from typing import List, Optional, Tuple
+
+import serial
+import serial.tools.list_ports
+
+
+def list_serial_ports() -> List[str]:
+    """返回本机可用串口列表, 如 ['COM3', 'COM15']。"""
+    return [p.device for p in serial.tools.list_ports.comports()]
+
+
+class Modem:
+    """EC20 调制解调器封装。"""
+
+    # URC 中代表呼叫结束的关键字 (ERROR 太宽泛, 不用它判断挂断)
+    CALL_END_URCS = ("NO CARRIER", "VOICE CALL: END", "BUSY", "NO ANSWER",
+                     "CME ERROR", "CMS ERROR")
+    CALL_BEGIN_URCS = ("VOICE CALL: BEGIN",)
+    RING_URCS = ("RING",)
+
+    def __init__(self, port: str, baudrate: int = 115200, log_cb=None):
+        self.port = port
+        self.baudrate = baudrate
+        self.log_cb = log_cb or (lambda msg: None)
+
+        self.ser: Optional[serial.Serial] = None
+        self._running = False
+        self._reader: Optional[threading.Thread] = None
+        self._resp_queue: queue.Queue = queue.Queue()
+        self._urc_queue: queue.Queue = queue.Queue()
+        self._write_lock = threading.Lock()
+
+    # ------------------------------------------------------------------ 日志
+    def _log(self, msg: str) -> None:
+        self.log_cb(msg)
+
+    # -------------------------------------------------------------- 生命周期
+    def open(self) -> None:
+        if self.ser and self.ser.is_open:
+            return
+        self.ser = serial.Serial(self.port, self.baudrate, timeout=0.15,
+                                 write_timeout=1, rtscts=False)
+        self._running = True
+        self._reader = threading.Thread(target=self._read_loop, daemon=True,
+                                        name="modem-reader")
+        self._reader.start()
+
+        # 基础初始化: 关回显、开启详细错误、设置 CRLF
+        self.send_command("ATE0", timeout=2)
+        self.send_command("AT+CMEE=2", timeout=2)
+        self._drain_urc()
+        self._log(f"串口 {self.port} 已打开")
+
+    def close(self) -> None:
+        self._running = False
+        if self.ser and self.ser.is_open:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+        self.ser = None
+        self._log("串口已关闭")
+
+    def is_open(self) -> bool:
+        return bool(self.ser and self.ser.is_open)
+
+    # -------------------------------------------------------------- 串口读取
+    def _read_loop(self) -> None:
+        while self._running and self.ser and self.ser.is_open:
+            try:
+                raw = self.ser.readline()
+            except Exception:
+                break
+            if not raw:
+                continue
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if not line:
+                continue
+
+            upper = line.upper()
+            # 注意: 不要把 "OK" 当 URC, 它会污染响应队列
+            is_urc = (upper.startswith("+CLCC:") or
+                      any(k in upper for k in self.CALL_END_URCS) or
+                      any(k in upper for k in self.CALL_BEGIN_URCS) or
+                      any(k in upper for k in self.RING_URCS))
+
+            # 所有行都进响应队列, 供当前命令消费
+            self._resp_queue.put(line)
+            if is_urc:
+                self._urc_queue.put(line)
+                self._log(f"  [URC] {line}")
+
+    def _drain_resp(self) -> None:
+        while not self._resp_queue.empty():
+            try:
+                self._resp_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _drain_urc(self) -> None:
+        while not self._urc_queue.empty():
+            try:
+                self._urc_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def pop_urc(self) -> Optional[str]:
+        try:
+            return self._urc_queue.get_nowait()
+        except queue.Empty:
+            return None
+
+    # ------------------------------------------------------------ AT 命令收发
+    def send_command(self, cmd: str, timeout: float = 3.0) -> List[str]:
+        """发送一条 AT 命令并返回响应行列表。线程安全。"""
+        if not self.is_open():
+            raise RuntimeError("串口未打开")
+        with self._write_lock:
+            self._drain_resp()
+            try:
+                self.ser.write((cmd + "\r\n").encode("ascii"))
+            except Exception as exc:
+                raise RuntimeError(f"写串口失败: {exc}") from exc
+
+            lines: List[str] = []
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    line = self._resp_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                lines.append(line)
+                up = line.upper()
+                if (up == "OK" or up == "ERROR" or
+                        up.startswith("+CME ERROR") or up.startswith("+CMS ERROR") or
+                        up == "NO CARRIER"):
+                    break
+            return lines
+
+    @staticmethod
+    def _ok(lines: List[str]) -> bool:
+        return any(line.upper() == "OK" for line in lines)
+
+    # -------------------------------------------------------------- 信息查询
+    def query_model(self) -> str:
+        lines = self.send_command("AT+QGMR", timeout=4)
+        for line in lines:
+            if line and not line.upper() in ("OK", "ERROR") and not line.startswith("+"):
+                return line
+        return "未知"
+
+    def query_sim(self) -> str:
+        """返回 SIM 状态描述。"""
+        lines = self.send_command("AT+CPIN?", timeout=3)
+        text = " ".join(lines).upper()
+        if "READY" in text:
+            return "SIM 就绪"
+        if "SIM PIN" in text:
+            return "需要 SIM PIN"
+        if "ERROR" in text:
+            return "未检测到 SIM / 异常"
+        return "未知"
+
+    def query_signal(self) -> str:
+        lines = self.send_command("AT+CSQ", timeout=3)
+        for line in lines:
+            if line.startswith("+CSQ:"):
+                m = re.search(r"\+CSQ:\s*(\d+),", line)
+                if m:
+                    val = int(m.group(1))
+                    if val == 99:
+                        return "无信号"
+                    return f"{val}/31 (约 {-113 + val * 2} dBm)"
+        return "未知"
+
+    def query_usb_config(self) -> Tuple[bool, str, bool]:
+        """
+        查询 USB 配置。返回 (固件是否支持UAC配置, 原始配置行, UAC位是否已开)。
+        EC20 的 USBCFG 返回形如: +QCFG: "usbcfg",0x2C7C,0x0125,1,1,1,1,1,0,1
+        只有 10 个参数才支持用 AT 开 UAC; 最后一个参数=1 表示 UAC 已启用。
+        """
+        lines = self.send_command('AT+QCFG="USBCFG"', timeout=4)
+        cfg_line = next((l for l in lines if l.upper().startswith("+QCFG")), "")
+        if not cfg_line:
+            self._log("  查询 USB 配置失败")
+            return False, "", False
+
+        self._log(f"  当前 USB 配置: {cfg_line}")
+        body = cfg_line.split(":", 1)[-1].strip()
+        parts = [p.strip() for p in body.split(",")]
+        # 形如: "usbcfg" | 0x2C7C | 0x0125 | 1 | 1 | 1 | 1 | 1 | 0 | 1
+        if len(parts) < 10:
+            self._log(f"  USBCFG 只有 {len(parts)} 个参数 (<10), 该固件不支持用 AT 开启 UAC")
+            return False, cfg_line, False
+
+        uac_on = parts[-1] == "1"
+        self._log(f"  USB 配置共 {len(parts)} 项, UAC 位 = {parts[-1]} ({'已开' if uac_on else '未开'})")
+        return True, cfg_line, uac_on
+
+    def enable_uac(self) -> Tuple[bool, bool]:
+        """
+        开启 UAC 声卡。完整流程:
+          1. 查询 USBCFG, 确认固件支持
+          2. 若 UAC 位未开 -> 写入 USBCFG 最后一位=1, 需要重启模组
+          3. 重启后发送 AT+QPCMV=1,2 启用语音路由
+        返回 (是否完成配置, 是否需要用户重插 USB 后再次点击)。
+        """
+        supported, cfg_line, uac_on = self.query_usb_config()
+        if not supported:
+            self._log("  UAC 配置失败: 固件不支持或查询无响应")
+            return False, False
+
+        # 第一步: UAC 位未开 -> 写入配置
+        if not uac_on:
+            body = cfg_line.split(":", 1)[-1].strip()
+            parts = [p.strip() for p in body.split(",")]
+            parts[-1] = "1"                       # 最后一位 = UAC
+            new_cfg = ",".join(parts)
+            cmd = f'AT+QCFG="USBCFG",{new_cfg}'
+            self._log(f"  写入 USB 配置: {cmd}")
+            ok = self._ok(self.send_command(cmd, timeout=4))
+            if not ok:
+                self._log("  UAC 位写入失败")
+                return False, False
+
+            self._log("  USB 配置已写入, 正在重启模组使其生效 (AT+CFUN=1,1) ...")
+            self.send_command("AT+CFUN=1,1", timeout=3)
+            self._log("  模组已重启。请等待约 10 秒, 重插一次 USB, 然后再次点击'检测模组'按钮完成第二步。")
+            return True, True                     # 配置成功, 但需要重插后再来一次
+
+        # 第二步: UAC 位已开 -> 发送 QPCMV
+        self._log("  UAC 位已开启, 发送 AT+QPCMV=1,2 ...")
+        ok = self._ok(self.send_command("AT+QPCMV=1,2", timeout=4))
+        if ok:
+            self._log("  UAC 语音路由已开启 ✓")
+            self._log("  请重新插拔 USB, 设备管理器 '声音、视频和游戏控制器' 下应出现 'AC Interface'")
+        else:
+            self._log("  AT+QPCMV=1,2 返回失败, 请确认模组为 CEFAG 语音版")
+        return ok, False
+
+    # ---------------------------------------------------------------- 拨号控制
+    def dial(self, number: str) -> Tuple[bool, str]:
+        """发起呼叫。返回 (是否命令成功, 响应摘要)。"""
+        self._drain_urc()
+        number = re.sub(r"[^\d+]", "", number.strip())
+        if not number:
+            return False, "号码为空"
+        cmd = f"ATD{number};"
+        self._log(f"  发送拨号命令: {cmd}")
+        lines = self.send_command(cmd, timeout=6)
+        text = " | ".join(lines)
+        up = text.upper()
+        if "NO CARRIER" in up or "BUSY" in up or "ERROR" in up:
+            return False, text
+        return self._ok(lines), text
+
+    def hangup(self) -> None:
+        """挂断当前通话。"""
+        self._log("  发送挂断命令: AT+CHUP")
+        self.send_command("AT+CHUP", timeout=3)
+
+    def active_calls(self) -> List[dict]:
+        """返回当前通话列表。每项含 idx/dir/stat/num。"""
+        lines = self.send_command("AT+CLCC", timeout=1.5)
+        calls = []
+        for line in lines:
+            if not line.upper().startswith("+CLCC:"):
+                continue
+            parts = [p.strip().strip('"') for p in line[6:].split(",")]
+            if len(parts) >= 3:
+                calls.append({
+                    "idx": parts[0],
+                    "dir": parts[1],       # 0=主叫(MO), 1=被叫(MT)
+                    "stat": parts[2],      # 0=active, 1=held, 2=dialing, 3=alerting, 4=incoming
+                    "num": parts[5] if len(parts) > 5 else "",
+                })
+        return calls
+
+    def is_connected(self) -> bool:
+        """是否存在 active 通话 (已接通)。"""
+        return any(c["stat"] == "0" for c in self.active_calls())
+
+    def has_any_call(self) -> bool:
+        """是否存在任何状态的通话 (dialing/alerting/active 等)。"""
+        return len(self.active_calls()) > 0
+
+    def wait_for_answer(self, timeout: float = 40.0,
+                        stop_cb=None) -> Tuple[bool, str]:
+        """等待接通。返回 (是否接通, 结束原因)。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if stop_cb and stop_cb():
+                return False, "用户停止"
+
+            # 先处理 URC
+            urc = self.pop_urc()
+            if urc:
+                up = urc.upper()
+                if any(k in up for k in self.CALL_END_URCS):
+                    return False, f"呼叫失败 ({urc})"
+                if any(k in up for k in self.CALL_BEGIN_URCS):
+                    return True, "已接通"
+
+            if self.is_connected():
+                return True, "已接通"
+
+            time.sleep(0.3)
+        return False, "接通超时"
+
+    def wait_for_call_end(self, max_duration: float,
+                          stop_cb=None) -> str:
+        """
+        在通话中等待, 直到: 对方挂断 / 达到 max_duration / 用户停止。
+        返回结束原因: '对端挂断' | '到达设定时长' | '用户停止'。
+        """
+        start = time.time()
+        # 先清空旧 URC, 避免误判
+        self._drain_urc()
+
+        while True:
+            if stop_cb and stop_cb():
+                return "用户停止"
+
+            urc = self.pop_urc()
+            if urc and any(k in urc.upper() for k in self.CALL_END_URCS):
+                self._log(f"  检测到对端挂断: {urc}")
+                return "对端挂断"
+
+            elapsed = time.time() - start
+            if elapsed >= max_duration:
+                return "到达设定时长"
+
+            # 只用 CLCC 做兜底检测, 降低串口压力
+            if not self.is_connected():
+                return "对端挂断"
+
+            time.sleep(0.4)
