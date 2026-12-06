@@ -127,13 +127,14 @@ class AudioPlayer:
 
         self._playing = True
         try:
+            dev = sd.query_devices(device_index)
+            self._log(f"  [音频] 输出设备: {dev['name']} (索引 {device_index})")
             with sd.OutputStream(
                 samplerate=TARGET_RATE,
                 channels=1,
                 dtype="int16",
                 device=device_index,
                 blocksize=BLOCK_FRAMES,
-                latency="low",
             ) as stream:
                 data = self._pcm
                 total = len(data)
@@ -169,13 +170,14 @@ class AudioPlayer:
         self._playing = True
         start_time = 0.0
         try:
+            dev = sd.query_devices(device_index)
+            self._log(f"  [音频] 输出设备: {dev['name']} (索引 {device_index})")
             with sd.OutputStream(
                 samplerate=TARGET_RATE,
                 channels=1,
                 dtype="int16",
                 device=device_index,
                 blocksize=BLOCK_FRAMES,
-                latency="low",
             ) as stream:
                 while self._playing:
                     if stop_cb and stop_cb():

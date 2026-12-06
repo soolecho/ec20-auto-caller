@@ -8,7 +8,7 @@ import re
 import sys
 from typing import List
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QTextCursor, QIcon, QPixmap, QPainter, QColor, QBrush
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QComboBox, QPushButton,
@@ -41,6 +41,9 @@ def load_app_icon() -> QIcon:
 
 
 class MainWindow(QMainWindow):
+    # 线程安全日志信号: 后台线程 emit, 主线程槽函数写 UI, 避免跨线程操作控件崩溃
+    log_sig = pyqtSignal(str)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
@@ -54,6 +57,9 @@ class MainWindow(QMainWindow):
         self.results: List[tuple] = []
         self._really_quit = False          # 是否真正退出 (区分于关闭到托盘)
         self.config = Config()
+
+        # 所有后台线程的日志都走信号, 由主线程写控件 (Qt 不允许跨线程操作 UI)
+        self.log_sig.connect(self._append_log)
 
         self._build_ui()
         self._build_tray()
@@ -318,8 +324,12 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------------- 辅助方法
     def _append_log(self, msg: str) -> None:
-        self.log.append(msg)
-        self.log.moveCursor(QTextCursor.MoveOperation.End)
+        """线程安全: 后台线程调用时转发到主线程, 避免跨线程操作控件导致崩溃。"""
+        if QThread.currentThread() == self.thread():
+            self.log.append(msg)
+            self.log.moveCursor(QTextCursor.MoveOperation.End)
+        else:
+            self.log_sig.emit(msg)
 
     def _update_count(self) -> None:
         nums = self._parse_numbers()

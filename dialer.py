@@ -152,42 +152,49 @@ class DialerWorker(QThread):
                 self._monitor = CallMonitor(self.modem, self)
                 self._monitor.start()
 
-                # 4) 播放语音
-                self.status_sig.emit(f"播放语音: {number}")
-                if self.loop_audio and self.call_duration > 0:
-                    play_result = self.player.play_loop(
-                        self.audio_device,
-                        duration=self.call_duration,
-                        stop_cb=self._should_stop,
-                    )
-                else:
-                    play_result = self.player.play_once(
-                        self.audio_device,
-                        stop_cb=self._should_stop,
-                    )
-                    if play_result == "完成" and not self._should_stop():
-                        # 单次播放结束, 继续等待到设定时长或对方挂断
-                        remain = max(0.0, self.call_duration - self.player.duration())
-                        if remain > 0:
-                            self._log(f"  语音播放完毕, 继续通话 {remain:.0f} 秒...")
-                            self.status_sig.emit(f"通话中(等待挂断): {number}")
-                            deadline = time.time() + remain
-                            while time.time() < deadline and not self._should_stop():
-                                time.sleep(0.3)
-
+                # 4) 播放语音 (单独保护: 播放出错也不能卡住, 仍要继续到挂断)
+                play_result = ""
+                try:
+                    self.status_sig.emit(f"播放语音: {number}")
+                    if self.loop_audio and self.call_duration > 0:
+                        play_result = self.player.play_loop(
+                            self.audio_device,
+                            duration=self.call_duration,
+                            stop_cb=self._should_stop,
+                        )
+                    else:
+                        play_result = self.player.play_once(
+                            self.audio_device,
+                            stop_cb=self._should_stop,
+                        )
+                        if play_result == "完成" and not self._should_stop():
+                            # 单次播放结束, 继续等待到设定时长或对方挂断
+                            remain = max(0.0, self.call_duration - self.player.duration())
+                            if remain > 0:
+                                self._log(f"  语音播放完毕, 继续通话 {remain:.0f} 秒...")
+                                self.status_sig.emit(f"通话中(等待挂断): {number}")
+                                deadline = time.time() + remain
+                                while time.time() < deadline and not self._should_stop():
+                                    time.sleep(0.3)
+                except Exception as exc:
+                    play_result = f"错误: {exc}"
                 self._log(f"  语音播放结果: {play_result}")
 
-                # 5) 停止监控并挂断
+                # 5) 停止监控并挂断 (无论如何都必须挂断, 否则电话一直通着)
                 if self._monitor:
                     self._monitor.running = False
                     self._monitor = None
+
+                try:
+                    self.modem.hangup()
+                except Exception as exc:
+                    self._log(f"  挂断异常: {exc}")
 
                 if self._peer_hung_up:
                     result = "对方挂断(已自动进入下一个)"
                 elif self._stop_requested:
                     result = "用户停止"
                 else:
-                    self.modem.hangup()
                     result = f"已挂断(通话{self.call_duration:.0f}秒)"
 
                 self.result_sig.emit(number, result)
@@ -205,6 +212,16 @@ class DialerWorker(QThread):
         except Exception as exc:
             self.error_sig.emit(str(exc))
             self._log(f"任务异常: {exc}")
+            # 兜底: 异常退出时确保没有遗留通话
+            try:
+                if self.modem.has_any_call():
+                    self.modem.hangup()
+                    self._log("  异常退出前已挂断通话")
+            except Exception:
+                pass
         finally:
+            if self._monitor:
+                self._monitor.running = False
+                self._monitor = None
             self.status_sig.emit("已停止")
             self.finished_sig.emit()
