@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
 from modem import Modem, list_serial_ports
 from audio_player import AudioPlayer
 from dialer import DialerWorker
+from check_worker import CheckWorker
 from config import Config
 
 APP_TITLE = "EC20 自动拨号语音播报工具 By春风予Lu"
@@ -180,6 +181,8 @@ class MainWindow(QMainWindow):
         """真正退出：保存设置、停止任务、关闭串口、退出应用。"""
         self._really_quit = True
         self._save_config()
+        if getattr(self, "_check_worker", None) and self._check_worker.isRunning():
+            self._check_worker.wait(3000)
         if self.worker and self.worker.isRunning():
             self.worker.request_stop()
             self.worker.wait(3000)
@@ -455,67 +458,92 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "音频加载失败", info)
 
     def check_modem(self) -> None:
+        """点击检测: 在后台线程执行串口操作, 不阻塞界面。"""
         port = self.cmb_port.currentText()
         if not port:
             QMessageBox.warning(self, "提示", "请先选择 AT 串口")
             return
+
+        # 检测中禁止重复点击
+        if getattr(self, "_check_worker", None) and self._check_worker.isRunning():
+            QMessageBox.information(self, "提示", "正在检测中, 请稍候...")
+            return
+
+        reply = QMessageBox.question(
+            self, "检测模组",
+            "是否同时配置并开启 USB 声卡 (UAC)?\n\n"
+            "• 选“是”：检测模组 + 配置 UAC（可能重启模块）\n"
+            "• 选“否”：仅检测模组型号 / SIM / 信号",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel)
+        if reply == QMessageBox.StandardButton.Cancel:
+            return
+        do_uac = (reply == QMessageBox.StandardButton.Yes)
+
         try:
             if self.modem is None or self.modem.port != port:
                 self.modem = Modem(port, log_cb=self._append_log)
-            if not self.modem.is_open():
-                self.modem.open()
-            model = self.modem.query_model()
-            sim = self.modem.query_sim()
-            signal = self.modem.query_signal()
-            self._append_log(f"模组型号: {model}")
-            self._append_log(f"SIM 状态: {sim}")
-            self._append_log(f"信号强度: {signal}")
-            # SIM 未就绪时重点提示
-            sim_warning = ""
-            if "未检测到" in sim or "PIN" in sim:
-                sim_warning = ("\n\n⚠ SIM 异常! 请检查:\n"
-                               "• SIM 卡是否插反 / 没插到底\n"
-                               "• 是否用了流量卡/物联卡 (多数不支持语音)\n"
-                               "• 换一张开通语音的普通手机卡试试")
-            QMessageBox.information(
-                self, "模组信息",
-                f"型号: {model}\nSIM: {sim}\n信号: {signal}{sim_warning}")
-
-            # 询问是否开启 UAC
-            reply = QMessageBox.question(
-                self, "开启 UAC",
-                "是否配置并开启 USB 虚拟声卡 (UAC)?\n\n"
-                "注意: EC20 需先写入配置并重启模组, 分两步完成。",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-            if reply == QMessageBox.StandardButton.Yes:
-                done, need_replug = self.modem.enable_uac()
-                if need_replug:
-                    QMessageBox.information(
-                        self, "第一步完成 · 需要重启模组",
-                        "USB 配置已写入 (UAC 位已打开), 模组已重启。\n\n"
-                        "请按以下步骤操作:\n"
-                        "1. 等待约 10 秒\n"
-                        "2. 拔掉 USB 线再重新插上\n"
-                        "3. 再次点击'检测模组 / 开启 UAC'按钮\n\n"
-                        "第二步会自动发送 AT+QPCMV=1,2 完成配置。")
-                elif done:
-                    QMessageBox.information(
-                        self, "UAC 已开启",
-                        "UAC 语音路由已开启 ✓\n\n"
-                        "请重新插拔 USB, 设备管理器 '声音、视频和游戏控制器' 下\n"
-                        "应出现 'AC Interface' 声卡。\n\n"
-                        "然后在程序里选中该音频设备即可放音。")
-                else:
-                    QMessageBox.warning(
-                        self, "UAC 开启失败",
-                        "请查看日志了解具体原因。\n\n"
-                        "常见原因:\n"
-                        "• 固件 USBCFG 参数不足 10 个 (不支持 AT 开 UAC)\n"
-                        "• 模组不是语音版\n"
-                        "• 串口响应超时, 可重试一次")
         except Exception as exc:
-            self._append_log(f"检测失败: {exc}")
-            QMessageBox.warning(self, "检测失败", str(exc))
+            QMessageBox.warning(self, "串口打开失败", str(exc))
+            return
+
+        self.btn_check.setEnabled(False)
+        self.btn_check.setText("检测中...")
+        self.status_label.setText("状态: 正在检测模组...")
+
+        worker = CheckWorker(self.modem, do_uac=do_uac)
+        worker.log_sig.connect(self._append_log)
+        worker.info_sig.connect(self._on_check_info)
+        worker.uac_sig.connect(self._on_check_uac)
+        worker.error_sig.connect(lambda e: QMessageBox.warning(self, "检测失败", e))
+        worker.finished_sig.connect(self._on_check_finished)
+        self._check_worker = worker
+        worker.start()
+
+    def _on_check_info(self, model: str, sim: str, signal: str) -> None:
+        """检测结果回来: 弹窗显示模组信息。"""
+        sim_warning = ""
+        if "未检测到" in sim or "PIN" in sim:
+            sim_warning = ("\n\n⚠ SIM 异常! 请检查:\n"
+                           "• SIM 卡是否插反 / 没插到底\n"
+                           "• 是否用了流量卡/物联卡 (多数不支持语音)\n"
+                           "• 换一张开通语音的普通手机卡试试")
+        QMessageBox.information(
+            self, "模组信息",
+            f"型号: {model}\nSIM: {sim}\n信号: {signal}{sim_warning}")
+
+    def _on_check_uac(self, done: bool, need_replug: bool) -> None:
+        """UAC 配置结果回来。"""
+        if need_replug:
+            QMessageBox.information(
+                self, "第一步完成 · 需要重启模组",
+                "USB 配置已写入 (UAC 位已打开), 模组已重启。\n\n"
+                "请按以下步骤操作:\n"
+                "1. 等待约 10 秒\n"
+                "2. 拔掉 USB 线再重新插上\n"
+                "3. 再次点击'检测模组 / 开启 UAC'按钮\n\n"
+                "第二步会自动发送 AT+QPCMV=1,2 完成配置。")
+        elif done:
+            QMessageBox.information(
+                self, "UAC 已开启",
+                "UAC 语音路由已开启 ✓\n\n"
+                "请重新插拔 USB, 设备管理器 '声音、视频和游戏控制器' 下\n"
+                "应出现 'AC Interface' 声卡。\n\n"
+                "然后在程序里选中该音频设备即可放音。")
+        else:
+            QMessageBox.warning(
+                self, "UAC 开启失败",
+                "请查看日志了解具体原因。\n\n"
+                "常见原因:\n"
+                "• 固件 USBCFG 参数不足 10 个 (不支持 AT 开 UAC)\n"
+                "• 模组不是语音版\n"
+                "• 串口响应超时, 可重试一次")
+
+    def _on_check_finished(self) -> None:
+        """检测线程结束: 恢复按钮状态。"""
+        self.btn_check.setEnabled(True)
+        self.btn_check.setText("检测模组 / 开启 UAC")
+        self.status_label.setText("状态: 空闲")
 
     def start_calling(self) -> None:
         numbers = self._parse_numbers()
