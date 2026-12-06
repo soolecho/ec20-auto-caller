@@ -32,7 +32,7 @@ jobs:
       - name: Build exe with Nuitka
         run: |
           python -m nuitka `
-            --assume-yes-to-install `
+            --assume-yes-for-downloads `
             --standalone `
             --enable-plugin=pyqt6 `
             --lto=no `
