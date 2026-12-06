@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号(如 1.0.7)，留空则用 1.0.0'
+        required: false
+        default: '1.0.0'
 
 permissions:
   contents: write
@@ -16,6 +21,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Determine version from tag
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $v = "${{ github.ref_name }}" -replace '^v', ''
+          } else {
+            $v = "${{ github.event.inputs.version }}"
+            if (-not $v) { $v = "1.0.0" }
+          }
+          Write-Output "APP_VERSION=$v" >> $env:GITHUB_ENV
+          $iss = Get-Content setup.iss -Raw
+          $iss = $iss -replace '#define AppVersion "[^"]*"', "#define AppVersion `"$v`""
+          Set-Content -Path setup.iss -Value $iss -Encoding utf8 -NoNewline
+          Write-Output "安装包版本: $v"
+        shell: pwsh
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -41,8 +61,8 @@ jobs:
             --windows-icon-from-ico=app.ico `
             --company-name="ChunfengYuLu" `
             --product-name="EC20 Auto Caller ByChunfengYuLu" `
-            --file-version=1.0.0.0 `
-            --product-version=1.0.0.0 `
+            --file-version="$($env:APP_VERSION).0" `
+            --product-version="$($env:APP_VERSION).0" `
             --file-description="EC20 Caller ByChunfengYuLu" `
             --include-data-files=app.ico=app.ico `
             --output-dir=build2 `
@@ -64,7 +84,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path release | Out-Null
           Copy-Item installer\EC20_Caller_Setup_*.exe release\
-          $zip = "release\EC20_Caller_Portable_ByChunfengYuLu.zip"
+          $zip = "release\EC20_Caller_Portable_$env:APP_VERSION`_ByChunfengYuLu.zip"
           Compress-Archive -Path build2\main.dist\* -DestinationPath $zip
         shell: pwsh
 
