@@ -49,9 +49,14 @@ class Modem:
     def open(self) -> None:
         if self.ser and self.ser.is_open:
             return
-        self.ser = serial.Serial(self.port, self.baudrate, timeout=0.15,
-                                 write_timeout=1, rtscts=False,
-                                 dtr=False, rts=False)
+        # 新版 pyserial 的构造函数不接受 dtr/rts 关键字,
+        # 先建未打开的对象并设置属性, 再 open, 避免部分板子上 DTR 触发模组复位。
+        self.ser = serial.Serial(port=None, baudrate=self.baudrate, timeout=0.15,
+                                 write_timeout=1, rtscts=False)
+        self.ser.dtr = False
+        self.ser.rts = False
+        self.ser.port = self.port
+        self.ser.open()
         self._running = True
         self._reader = threading.Thread(target=self._read_loop, daemon=True,
                                         name="modem-reader")

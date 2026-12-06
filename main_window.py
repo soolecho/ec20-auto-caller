@@ -382,8 +382,12 @@ class MainWindow(QMainWindow):
                 continue
             s = None
             try:
-                s = serial.Serial(p, 115200, timeout=0.2, write_timeout=0.5,
-                                  dtr=False, rts=False)
+                s = serial.Serial(port=None, baudrate=115200, timeout=0.2,
+                                  write_timeout=0.5)
+                s.dtr = False
+                s.rts = False
+                s.port = p
+                s.open()
                 s.reset_input_buffer()
                 s.write(b"AT\r\n")
                 end = time.time() + 0.8
