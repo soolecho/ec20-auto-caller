@@ -373,6 +373,40 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 self.cmb_audio.setCurrentIndex(idx)
 
+    def _find_at_port(self, ports: List[str]) -> str:
+        """在串口列表里找出会回 OK 的 EC20 AT 口(跳过 COM1)。"""
+        import serial
+        import time
+        for p in ports:
+            if re.search(r"COM1$", p, re.I):
+                continue
+            s = None
+            try:
+                s = serial.Serial(p, 115200, timeout=0.2, write_timeout=0.5,
+                                  dtr=False, rts=False)
+                s.reset_input_buffer()
+                s.write(b"AT\r\n")
+                end = time.time() + 0.8
+                buf = b""
+                while time.time() < end:
+                    chunk = s.read(64)
+                    if chunk:
+                        buf += chunk
+                        if b"OK" in buf:
+                            break
+                if b"OK" in buf:
+                    self._append_log(f"  自动找到 AT 口: {p}")
+                    return p
+            except Exception:
+                pass
+            finally:
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+        return ""
+
     # ---------------------------------------------------------------- 配置文件
     def _load_config(self) -> None:
         """启动时载入上次的设置。"""
@@ -592,14 +626,50 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        # 准备 modem
+        # 准备 modem —— UAC 开启/重插 USB 后端口会重枚举, 必须重建, 不能复用旧句柄
         try:
-            if self.modem is None or self.modem.port != port:
-                self.modem = Modem(port, log_cb=self._append_log)
-            if not self.modem.is_open():
-                self.modem.open()
+            if self.modem is not None:
+                self.modem.close()
+                self.modem = None
+            ports = list_serial_ports()
+            port = self.cmb_port.currentText()
+            if port not in ports:
+                found = self._find_at_port(ports)
+                if found:
+                    port = found
+                    self.cmb_port.setCurrentText(port)
+                    self._append_log(f"  原串口失效, 已自动切换到 {port}")
+            if port not in ports:
+                raise RuntimeError(f"串口 {port} 已不存在, 请刷新串口列表")
+            self.modem = Modem(port, log_cb=self._append_log)
+            self.modem.open()
+            model = self.modem.query_model()
+            if not self.modem.reader_alive() or "EC20" not in model.upper():
+                self._append_log(f"  串口 {port} 无响应(型号={model}), 自动查找 AT 口...")
+                self.modem.close()
+                found = self._find_at_port(ports)
+                if found:
+                    port = found
+                    self.cmb_port.setCurrentText(port)
+                    self.modem = Modem(port, log_cb=self._append_log)
+                    self.modem.open()
+                    model = self.modem.query_model()
+            if not self.modem.reader_alive() or "EC20" not in model.upper():
+                raise RuntimeError(f"AT 口无效(型号={model}), 请重插 USB 后点击刷新串口")
+            self._append_log(f"  串口 {port} 就绪(型号 {model}, 读线程正常)")
+
+            # 重插 USB 后 QPCMV 会丢失, 每次拨号前重新确认语音路由
+            if not self.modem.ensure_audio_route():
+                raise RuntimeError("UAC 语音路由未开启, 请先在检测里完成 UAC 两步配置并重插 USB")
+
+            # 刷新音频设备: 重插 USB 后索引会变, 按名称重新匹配
+            self._refresh_devices()
+            audio_idx = self.cmb_audio.currentData()
+            if audio_idx is None:
+                raise RuntimeError("未找到可用音频设备, 请确认 AC Interface 声卡已出现")
+            self._append_log(f"  [音频] 输出设备: {self.cmb_audio.currentText()}")
         except Exception as exc:
-            QMessageBox.warning(self, "串口打开失败", str(exc))
+            QMessageBox.warning(self, "串口/音频准备失败", str(exc))
             return
 
         self.results.clear()

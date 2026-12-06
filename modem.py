@@ -50,7 +50,8 @@ class Modem:
         if self.ser and self.ser.is_open:
             return
         self.ser = serial.Serial(self.port, self.baudrate, timeout=0.15,
-                                 write_timeout=1, rtscts=False)
+                                 write_timeout=1, rtscts=False,
+                                 dtr=False, rts=False)
         self._running = True
         self._reader = threading.Thread(target=self._read_loop, daemon=True,
                                         name="modem-reader")
@@ -70,10 +71,20 @@ class Modem:
             except Exception:
                 pass
         self.ser = None
+        self._reader = None
         self._log("串口已关闭")
 
     def is_open(self) -> bool:
         return bool(self.ser and self.ser.is_open)
+
+    def reader_alive(self) -> bool:
+        """读线程是否存活。UAC 开启后 USB 重枚举会让读线程静默退出。"""
+        return bool(self._reader and self._reader.is_alive())
+
+    def reopen(self) -> None:
+        """丢弃旧句柄并重新打开(用于 USB 重枚举后恢复)。"""
+        self.close()
+        self.open()
 
     # -------------------------------------------------------------- 串口读取
     def _read_loop(self) -> None:
@@ -261,24 +272,92 @@ class Modem:
             self._log("  AT+QPCMV=1,2 返回失败, 请确认模组为 CEFAG 语音版")
         return ok, False
 
+    def ensure_audio_route(self) -> bool:
+        """
+        确保 UAC 语音路由已开启。
+
+        注意: AT+QPCMV=1,2 断电/重启后不保存, 每次重插 USB 后都要重发。
+        """
+        def _read_route() -> str:
+            for line in self.send_command("AT+QPCMV?", timeout=3):
+                if line.upper().startswith("+QPCMV:"):
+                    return line[7:].strip()
+            return ""
+
+        current = _read_route()
+        self._log(f"  当前语音路由(QPCMV): {current or '未查询到'}")
+        if current.replace(" ", "") == "1,2":
+            return True
+
+        ok = self._ok(self.send_command("AT+QPCMV=1,2", timeout=4))
+        if not ok:
+            self._log("  ⚠ 开启语音路由失败 (请确认已开启 UAC 并重启过模组)")
+            return False
+        after = _read_route()
+        self._log(f"  语音路由已开启 ✓ (QPCMV={after or '1,2'})")
+        return True
+
     # ---------------------------------------------------------------- 拨号控制
     def dial(self, number: str) -> Tuple[bool, str]:
-        """发起呼叫。返回 (是否命令成功, 响应摘要)。"""
+        """
+        发起呼叫。返回 (是否起呼成功, 响应摘要)。
+
+        注意: 开启 UAC 后模组 USB 会重枚举, AT 串口的 OK 可能丢失,
+        但 ATD 已经真正执行。因此不能只靠 OK 判断, 要用 AT+CLCC
+        确认有没有"新出现的、拨给该号码的通话"。
+        """
         self._drain_urc()
         number = re.sub(r"[^\d+]", "", number.strip())
         if not number:
             return False, "号码为空"
+
+        # 拨号前的通话快照, 用于识别"新起呼"的那一路
+        try:
+            before = {c["idx"] for c in self.active_calls()}
+        except Exception:
+            before = set()
+
+        if not self.reader_alive():
+            self._log("  ⚠ 串口读线程已退出, 尝试重开串口...")
+            try:
+                self.reopen()
+                self._log("  串口已重新打开")
+            except Exception as exc:
+                return False, f"串口读线程失效且重开失败: {exc}"
+
         cmd = f"ATD{number};"
         self._log(f"  发送拨号命令: {cmd}")
         lines = self.send_command(cmd, timeout=6)
         text = " | ".join(lines)
         up = text.upper()
-        if "NO CARRIER" in up or "BUSY" in up or "ERROR" in up:
-            return False, text
+        self._log(f"  ATD 原始响应: {text or '(空)'}")
+
+        if "NO CARRIER" in up or "BUSY" in up:
+            return False, text or "呼叫被拒绝"
+        if "+CME ERROR" in up or "+CMS ERROR" in up:
+            return False, text or "模组返回错误"
+
         ok = self._ok(lines)
+        want = self._digits(number)
+        # OK 丢失时, 用 CLCC 确认是否真的起呼了
+        if not ok:
+            try:
+                for c in self.active_calls():
+                    if c["idx"] in before:
+                        continue
+                    got = self._digits(c["num"])
+                    if (not got or want.endswith(got) or got.endswith(want)):
+                        ok = True
+                        text = (text + " | " if text else "") + \
+                               f"CLCC确认起呼(idx={c['idx']},stat={c['stat']})"
+                        self._log(f"  OK 未收到, 但 CLCC 确认已起呼: {text}")
+                        break
+            except Exception as exc:
+                self._log(f"  CLCC 确认失败: {exc}")
+
         if ok:
-            self.dialed_number = number      # 供 is_connected() 精确匹配, 避免误判残留通话
-        return ok, text
+            self.dialed_number = number   # 供 is_connected() 精确匹配, 避免误判残留通话
+        return ok, text or "无响应(可能USB重枚举)"
 
     def hangup(self) -> None:
         """挂断当前通话。"""
