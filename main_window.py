@@ -481,8 +481,14 @@ class MainWindow(QMainWindow):
         do_uac = (reply == QMessageBox.StandardButton.Yes)
 
         try:
-            if self.modem is None or self.modem.port != port:
-                self.modem = Modem(port, log_cb=self._append_log)
+            # 每次检测都重建串口对象: 模块重启后 COM 口会重新枚举,
+            # 旧句柄可能看起来还开着但已经失效, 必须先关掉再重新打开。
+            if self.modem is not None:
+                try:
+                    self.modem.close()
+                except Exception:
+                    pass
+            self.modem = Modem(port, log_cb=self._append_log)
         except Exception as exc:
             QMessageBox.warning(self, "串口打开失败", str(exc))
             return

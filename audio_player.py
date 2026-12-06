@@ -148,7 +148,8 @@ class AudioPlayer:
                         # 尾部补零, 保持块大小一致
                         pad = np.zeros(BLOCK_FRAMES - len(block), dtype=np.int16)
                         block = np.concatenate([block, pad])
-                    stream.write(block, blocking=True)
+                    # sounddevice 的 write() 本身是阻塞式的, 没有 blocking 参数
+                    stream.write(block)
             return "完成"
         except Exception as exc:
             return f"错误: {exc}"
@@ -191,7 +192,7 @@ class AudioPlayer:
                         if len(block) < BLOCK_FRAMES:
                             pad = np.zeros(BLOCK_FRAMES - len(block), dtype=np.int16)
                             block = np.concatenate([block, pad])
-                        stream.write(block, blocking=True)
+                        stream.write(block)
                         start_time += BLOCK_FRAMES / TARGET_RATE
                         if 0 < duration <= start_time:
                             return "完成"

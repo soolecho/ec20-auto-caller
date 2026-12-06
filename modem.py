@@ -39,6 +39,7 @@ class Modem:
         self._resp_queue: queue.Queue = queue.Queue()
         self._urc_queue: queue.Queue = queue.Queue()
         self._write_lock = threading.Lock()
+        self.dialed_number: str = ""      # 最近一次拨出的号码, 用于精确判断接通
 
     # ------------------------------------------------------------------ 日志
     def _log(self, msg: str) -> None:
@@ -183,24 +184,36 @@ class Modem:
                     return f"{val}/31 (约 {-113 + val * 2} dBm)"
         return "未知"
 
+    @staticmethod
+    def _parse_usb_config(cfg_line: str) -> List[str]:
+        """
+        解析 +QCFG: "usbcfg",0x2C7C,0x0125,1,1,1,1,1,0,1
+        注意: 字符串里的 "usbcfg" 是配置名, 不是参数, 写命令时不能带上,
+        否则会变成 AT+QCFG="usbcfg","usbcfg",... 导致模组返回 ERROR。
+        """
+        body = cfg_line.split(":", 1)[-1].strip()
+        parts = [p.strip() for p in body.split(",") if p.strip()]
+        if parts and parts[0].strip('"').lower() == "usbcfg":
+            parts = parts[1:]
+        return parts
+
     def query_usb_config(self) -> Tuple[bool, str, bool]:
         """
         查询 USB 配置。返回 (固件是否支持UAC配置, 原始配置行, UAC位是否已开)。
         EC20 的 USBCFG 返回形如: +QCFG: "usbcfg",0x2C7C,0x0125,1,1,1,1,1,0,1
-        只有 10 个参数才支持用 AT 开 UAC; 最后一个参数=1 表示 UAC 已启用。
+        共 9 个参数, 最后一位=1 表示 UAC 已启用。
         """
-        lines = self.send_command('AT+QCFG="USBCFG"', timeout=4)
+        lines = self.send_command('AT+QCFG="usbcfg"', timeout=4)
         cfg_line = next((l for l in lines if l.upper().startswith("+QCFG")), "")
         if not cfg_line:
             self._log("  查询 USB 配置失败")
             return False, "", False
 
         self._log(f"  当前 USB 配置: {cfg_line}")
-        body = cfg_line.split(":", 1)[-1].strip()
-        parts = [p.strip() for p in body.split(",")]
-        # 形如: "usbcfg" | 0x2C7C | 0x0125 | 1 | 1 | 1 | 1 | 1 | 0 | 1
-        if len(parts) < 10:
-            self._log(f"  USBCFG 只有 {len(parts)} 个参数 (<10), 该固件不支持用 AT 开启 UAC")
+        parts = self._parse_usb_config(cfg_line)
+        # 形如: 0x2C7C | 0x0125 | 1 | 1 | 1 | 1 | 1 | 0 | 1  (共9项, 末位=UAC)
+        if len(parts) < 9:
+            self._log(f"  USBCFG 只有 {len(parts)} 个参数 (<9), 该固件不支持用 AT 开启 UAC")
             return False, cfg_line, False
 
         uac_on = parts[-1] == "1"
@@ -222,15 +235,15 @@ class Modem:
 
         # 第一步: UAC 位未开 -> 写入配置
         if not uac_on:
-            body = cfg_line.split(":", 1)[-1].strip()
-            parts = [p.strip() for p in body.split(",")]
+            parts = self._parse_usb_config(cfg_line)
             parts[-1] = "1"                       # 最后一位 = UAC
             new_cfg = ",".join(parts)
-            cmd = f'AT+QCFG="USBCFG",{new_cfg}'
+            cmd = f'AT+QCFG="usbcfg",{new_cfg}'
             self._log(f"  写入 USB 配置: {cmd}")
-            ok = self._ok(self.send_command(cmd, timeout=4))
+            resp = self.send_command(cmd, timeout=5)
+            ok = self._ok(resp)
             if not ok:
-                self._log("  UAC 位写入失败")
+                self._log(f"  UAC 位写入失败, 模组返回: {' | '.join(resp) or '(无响应)'}")
                 return False, False
 
             self._log("  USB 配置已写入, 正在重启模组使其生效 (AT+CFUN=1,1) ...")
@@ -262,7 +275,10 @@ class Modem:
         up = text.upper()
         if "NO CARRIER" in up or "BUSY" in up or "ERROR" in up:
             return False, text
-        return self._ok(lines), text
+        ok = self._ok(lines)
+        if ok:
+            self.dialed_number = number      # 供 is_connected() 精确匹配, 避免误判残留通话
+        return ok, text
 
     def hangup(self) -> None:
         """挂断当前通话。"""
@@ -282,13 +298,32 @@ class Modem:
                     "idx": parts[0],
                     "dir": parts[1],       # 0=主叫(MO), 1=被叫(MT)
                     "stat": parts[2],      # 0=active, 1=held, 2=dialing, 3=alerting, 4=incoming
+                    "mode": parts[3] if len(parts) > 3 else "0",  # 0=语音
                     "num": parts[5] if len(parts) > 5 else "",
                 })
         return calls
 
+    @staticmethod
+    def _digits(s: str) -> str:
+        return re.sub(r"\D", "", s or "")
+
     def is_connected(self) -> bool:
-        """是否存在 active 通话 (已接通)。"""
-        return any(c["stat"] == "0" for c in self.active_calls())
+        """
+        是否已接通: 只认「自己拨出的主叫语音通话」且状态为 active。
+        不能简单看 stat==0 —— 模块里可能残留被叫/数据通话 (dir=1, stat=0),
+        会把拨号中的通话误判成已接通, 导致刚拨出去就挂断。
+        """
+        want = self._digits(self.dialed_number)
+        for c in self.active_calls():
+            if c["dir"] != "0" or c["stat"] != "0":
+                continue
+            if c["mode"] not in ("", "0"):
+                continue
+            got = self._digits(c["num"])
+            # 号码可能带 +86 / 无号码, 用后缀匹配兼容
+            if not want or not got or want.endswith(got) or got.endswith(want):
+                return True
+        return False
 
     def has_any_call(self) -> bool:
         """是否存在任何状态的通话 (dialing/alerting/active 等)。"""
