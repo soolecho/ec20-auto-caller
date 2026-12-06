@@ -3,9 +3,11 @@ EC20 自动拨号语音播报工具 —— PyQt6 主界面
 功能: 导入号码 / 设置通话时长与拨号间隔 / 选择语音文件 / 一键批量拨打 / 实时日志
 """
 
+import csv
 import os
 import re
 import sys
+from datetime import datetime
 from typing import List
 
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
@@ -15,6 +17,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QFileDialog,
     QMessageBox, QGroupBox, QVBoxLayout, QHBoxLayout, QGridLayout,
     QProgressBar, QSplitter, QFrame, QSystemTrayIcon, QMenu,
+    QTableWidget, QTableWidgetItem, QHeaderView,
 )
 
 from modem import Modem, list_serial_ports
@@ -22,6 +25,14 @@ from audio_player import AudioPlayer
 from dialer import DialerWorker
 from check_worker import CheckWorker
 from config import Config
+from progress_card import ProgressCard
+
+# 日志默认只显示这些关键状态；勾选“详细日志”后显示所有
+LOG_KEYWORDS = (
+    "开始批量拨打", "任务结束", "全部号码处理完毕", "第 ", "通话已接通",
+    "未接通", "拨号失败", "拨号异常", "已挂断", "对方挂断", "用户停止",
+    "任务异常", "错误:", "收到停止请求",
+)
 
 APP_TITLE = "EC20 自动拨号语音播报工具 By春风予Lu"
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico")
@@ -54,7 +65,7 @@ class MainWindow(QMainWindow):
         self.player = AudioPlayer(log_cb=self._append_log)
         self.worker: DialerWorker | None = None
         self.audio_path: str = ""
-        self.results: List[tuple] = []
+        self.results: List[tuple] = []     # (号码, 结果, 时间)
         self._really_quit = False          # 是否真正退出 (区分于关闭到托盘)
         self.config = Config()
 
@@ -63,6 +74,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_tray()
+        self.card = ProgressCard(click_cb=self._toggle_window)
         self._refresh_ports()
         self._refresh_devices()
         self._load_config()                 # 载入上次保存的设置
@@ -194,6 +206,8 @@ class MainWindow(QMainWindow):
             self.worker.wait(3000)
         if self.modem and self.modem.is_open():
             self.modem.close()
+        if hasattr(self, "card"):
+            self.card.hide_card()
         self.tray.hide()
         QApplication.quit()
 
@@ -312,22 +326,55 @@ class MainWindow(QMainWindow):
         panel = QWidget()
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        group = QGroupBox("运行日志")
-        gl = QVBoxLayout(group)
+        layout.setSpacing(6)
+
+        # --- 接听结果表格 ---
+        res_group = QGroupBox("接听结果")
+        rl = QVBoxLayout(res_group)
+        self.tbl_results = QTableWidget(0, 3)
+        self.tbl_results.setHorizontalHeaderLabels(["号码", "结果", "时间"])
+        self.tbl_results.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tbl_results.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tbl_results.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_results.verticalHeader().setVisible(False)
+        self.tbl_results.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_results.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.tbl_results.setMaximumHeight(210)
+        rl.addWidget(self.tbl_results)
+
+        res_btn = QHBoxLayout()
+        self.btn_export = QPushButton("导出接通记录 (CSV)")
+        self.btn_export.clicked.connect(self.export_results)
+        res_btn.addWidget(self.btn_export)
+        res_btn.addStretch(1)
+        rl.addLayout(res_btn)
+        layout.addWidget(res_group)
+
+        # --- 精简日志（默认只显示状态，可勾选看全部） ---
+        log_group = QGroupBox("状态日志")
+        lg = QVBoxLayout(log_group)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setFont(QFont("Consolas", 10))
-        self.log.setStyleSheet("background:#fafafa; color:#222;")
-        gl.addWidget(self.log)
-        layout.addWidget(group)
+        self.log.setMaximumHeight(120)
+        lg.addWidget(self.log)
+        self.chk_detail = QCheckBox("显示详细日志 (含 URC / AT 命令)")
+        self.chk_detail.setChecked(False)
+        self.chk_detail.stateChanged.connect(
+            lambda: self._append_log("=== 已切换日志详细程度 ==="))
+        lg.addWidget(self.chk_detail)
+        layout.addWidget(log_group)
         return panel
 
     # -------------------------------------------------------------- 辅助方法
     def _append_log(self, msg: str) -> None:
         """线程安全: 后台线程调用时转发到主线程, 避免跨线程操作控件导致崩溃。"""
         if QThread.currentThread() == self.thread():
-            self.log.append(msg)
-            self.log.moveCursor(QTextCursor.MoveOperation.End)
+            detail_on = bool(getattr(self, "chk_detail", None)
+                             and self.chk_detail.isChecked())
+            if detail_on or any(k in msg for k in LOG_KEYWORDS):
+                self.log.append(msg)
+                self.log.moveCursor(QTextCursor.MoveOperation.End)
         else:
             self.log_sig.emit(msg)
 
@@ -435,9 +482,7 @@ class MainWindow(QMainWindow):
             if idx >= 0:
                 self.cmb_audio.setCurrentIndex(idx)
 
-        # 号码列表
-        if cfg.get("numbers"):
-            self.txt_numbers.setPlainText(cfg["numbers"])
+        # 号码列表不保存到配置文件, 每次启动留空
 
         # 时间参数
         self.sp_call.setValue(int(cfg.get("call_duration", 30)))
@@ -455,7 +500,7 @@ class MainWindow(QMainWindow):
         elif audio_path:
             self._append_log(f"上次的语音文件已不存在: {audio_path}")
 
-        if any(cfg.get(k) for k in ("port", "numbers", "audio_path")):
+        if any(cfg.get(k) for k in ("port", "audio_path")):
             self._append_log(f"已载入上次设置 (配置文件: {self.config.path})")
 
     def _save_config(self) -> None:
@@ -465,7 +510,6 @@ class MainWindow(QMainWindow):
             "port": self.cmb_port.currentText(),
             "audio_device_name": audio_name,
             "audio_device_index": self.cmb_audio.currentData(),
-            "numbers": self.txt_numbers.toPlainText(),
             "audio_path": self.audio_path,
             "call_duration": self.sp_call.value(),
             "dial_delay": self.sp_delay.value(),
@@ -677,13 +721,16 @@ class MainWindow(QMainWindow):
             return
 
         self.results.clear()
+        self.tbl_results.setRowCount(0)
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         if hasattr(self, "act_start"):
             self.act_start.setEnabled(False)
             self.act_stop.setEnabled(True)
         self.progress.setValue(0)
+        self.progress.setMaximum(len(numbers))
         self.progress.setFormat(f"0 / {len(numbers)}")
+        self.card.show_card(total=len(numbers))
 
         self.worker = DialerWorker(
             modem=self.modem,
@@ -709,20 +756,35 @@ class MainWindow(QMainWindow):
         if self.worker and self.worker.isRunning():
             self.worker.request_stop()
             self.btn_stop.setEnabled(False)
+            self.card.set_status("正在停止...")
             if hasattr(self, "act_stop"):
                 self.act_stop.setEnabled(False)
 
     # ---------------------------------------------------------------- 信号槽
     def _on_status(self, text: str) -> None:
         self.status_label.setText(f"状态: {text}")
+        self.card.set_status(text)
 
     def _on_progress(self, current: int, total: int) -> None:
         self.progress.setMaximum(total)
         self.progress.setValue(current)
         self.progress.setFormat(f"{current} / {total}")
+        self.card.set_progress(current, total)
 
     def _on_result(self, number: str, result: str) -> None:
-        self.results.append((number, result))
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.results.append((number, result, ts))
+        row = self.tbl_results.rowCount()
+        self.tbl_results.insertRow(row)
+        for col, text in enumerate((number, result, ts)):
+            item = QTableWidgetItem(text)
+            if col == 1:
+                if any(k in result for k in ("已接通", "已挂断", "通话", "对方挂断")):
+                    item.setForeground(QColor("#1d7a3f"))
+                elif any(k in result for k in ("失败", "未接通", "异常", "超时")):
+                    item.setForeground(QColor("#b23b3b"))
+            self.tbl_results.setItem(row, col, item)
+        self.tbl_results.scrollToBottom()
 
     def _on_finished(self) -> None:
         self.btn_start.setEnabled(True)
@@ -732,8 +794,32 @@ class MainWindow(QMainWindow):
             self.act_stop.setEnabled(False)
         self.progress.setFormat("已完成")
         self.status_label.setText("状态: 空闲")
-        self._append_log(f"=== 任务结束, 成功处理 {len(self.results)} 个号码 ===")
-        self.notify("任务完成", f"已处理 {len(self.results)} 个号码")
+
+        connected = sum(1 for _, r, _ in self.results
+                        if any(k in r for k in ("已挂断", "对方挂断", "通话")))
+        summary = f"共 {len(self.results)} 个，接通 {connected} 个"
+        self._append_log(f"=== 任务结束: {summary} ===")
+        self.card.show_result(summary)
+        self.notify("任务完成", summary)
+
+    def export_results(self) -> None:
+        """导出接听记录为 CSV (Excel 可直接打开中文)。"""
+        if not self.results:
+            QMessageBox.information(self, "提示", "当前没有接听记录可导出")
+            return
+        default = f"接听记录_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出接通记录", default, "CSV 文件 (*.csv)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["号码", "结果", "时间"])
+                writer.writerows(self.results)
+            self._append_log(f"接听记录已导出: {path} ({len(self.results)} 条)")
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
 
     def closeEvent(self, event) -> None:
         """关闭窗口时最小化到托盘, 除非是真正退出。"""

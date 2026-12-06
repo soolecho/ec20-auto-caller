@@ -15,7 +15,6 @@ class Config:
         "port": "",
         "audio_device_name": "",
         "audio_device_index": None,
-        "numbers": "",
         "audio_path": "",
         "call_duration": 30,
         "dial_delay": 3.0,
@@ -35,6 +34,7 @@ class Config:
             if self.path.exists():
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
+                    loaded.pop("numbers", None)   # 号码列表不再持久化
                     self.data.update(loaded)
         except Exception:
             pass
