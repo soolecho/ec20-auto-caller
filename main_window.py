@@ -31,7 +31,7 @@ from progress_card import ProgressCard
 LOG_KEYWORDS = (
     "开始批量拨打", "任务结束", "全部号码处理完毕", "第 ", "通话已接通",
     "未接通", "拨号失败", "拨号异常", "已挂断", "对方挂断", "用户停止",
-    "任务异常", "错误:", "收到停止请求",
+    "任务异常", "错误:", "收到停止请求", "[检测]", "语音文件就绪",
 )
 
 APP_TITLE = "EC20 自动拨号语音播报工具 By春风予Lu"
@@ -408,17 +408,26 @@ class MainWindow(QMainWindow):
     def _refresh_devices(self) -> None:
         current = self.cmb_audio.currentData()
         self.cmb_audio.clear()
-        devices = AudioPlayer.list_output_devices()
-        suggestions = AudioPlayer.suggest_uac_devices()
+        # 逐个校验: 多个 "AC Interface" 里只有支持 8kHz/单声道/16bit 的才标可用
+        devices = AudioPlayer.validate_all_devices()
         for dev in devices:
-            mark = " ★EC20?" if dev["index"] in suggestions else ""
+            if dev["ok"] and dev["uac_name"]:
+                mark = " ★EC20可用"
+            elif dev["ok"]:
+                mark = ""
+            elif dev["uac_name"]:
+                mark = " ✗不支持(可能非EC20声卡)"
+            else:
+                mark = ""
             self.cmb_audio.addItem(f"{dev['index']}: {dev['name']}{mark}", dev["index"])
+        # 优先自动选中: 名称像 UAC 且校验通过的设备
+        usable = [d for d in devices if d["ok"] and d["uac_name"]]
         if current is not None:
             idx = self.cmb_audio.findData(current)
             if idx >= 0:
                 self.cmb_audio.setCurrentIndex(idx)
-        elif suggestions:
-            idx = self.cmb_audio.findData(suggestions[0])
+        elif usable:
+            idx = self.cmb_audio.findData(usable[0]["index"])
             if idx >= 0:
                 self.cmb_audio.setCurrentIndex(idx)
 
@@ -717,6 +726,12 @@ class MainWindow(QMainWindow):
             audio_idx = self.cmb_audio.currentData()
             if audio_idx is None:
                 raise RuntimeError("未找到可用音频设备, 请确认 AC Interface 声卡已出现")
+            # 检测 2: 校验选中的设备真能按 8kHz/单声道/16bit 输出
+            dev_ok, dev_info = AudioPlayer.validate_device(int(audio_idx))
+            if not dev_ok:
+                raise RuntimeError(f"选中的音频设备不可用: {dev_info}\n"
+                                   "请在下拉框中改选带 ★EC20可用 标记的设备")
+            self._append_log(f"  [检测] 音频设备校验通过 ✓ {dev_info}")
             self._append_log(f"  [音频] 输出设备: {self.cmb_audio.currentText()}")
         except Exception as exc:
             QMessageBox.warning(self, "串口/音频准备失败", str(exc))
