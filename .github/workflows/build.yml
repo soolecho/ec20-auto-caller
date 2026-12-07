@@ -70,6 +70,12 @@ jobs:
             main.py
         shell: pwsh
 
+      - name: Rename executable
+        run: |
+          Rename-Item -Path build2\main.dist\main.exe -NewName EC20_Caller.exe
+          Write-Output "已重命名: $(Get-ChildItem build2\main.dist\EC20_Caller.exe | Select-Object -ExpandProperty FullName)"
+        shell: pwsh
+
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
 
