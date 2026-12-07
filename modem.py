@@ -289,18 +289,25 @@ class Modem:
                     return line[7:].strip()
             return ""
 
+        # 检测 3: AT 回读确认路由真的是 1,2, 而不是只看写入命令返回 OK
         current = _read_route()
-        self._log(f"  当前语音路由(QPCMV): {current or '未查询到'}")
+        self._log(f"  [检测] 当前语音路由(QPCMV): {current or '未查询到'}")
         if current.replace(" ", "") == "1,2":
+            self._log("  [检测] 语音路由回读确认 1,2 ✓")
             return True
 
         ok = self._ok(self.send_command("AT+QPCMV=1,2", timeout=4))
         if not ok:
-            self._log("  ⚠ 开启语音路由失败 (请确认已开启 UAC 并重启过模组)")
+            self._log("  ⚠ [检测] 开启语音路由失败 (请确认已开启 UAC 并重启过模组)")
             return False
-        after = _read_route()
-        self._log(f"  语音路由已开启 ✓ (QPCMV={after or '1,2'})")
-        return True
+        after = _read_route().replace(" ", "")
+        # 写入 OK 后必须再回读一次确认生效, 防止命令被接受但路由未真正切换
+        if after == "1,2":
+            self._log(f"  [检测] 语音路由已开启并回读确认 ✓ (QPCMV={after})")
+            return True
+        self._log(f"  ⚠ [检测] 写入 QPCMV=1,2 返回 OK, 但回读为 "
+                  f"'{after or '空'}', 路由未生效")
+        return False
 
     # ---------------------------------------------------------------- 拨号控制
     def dial(self, number: str) -> Tuple[bool, str]:
