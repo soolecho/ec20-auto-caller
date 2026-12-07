@@ -357,6 +357,8 @@ class MainWindow(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setFont(QFont("Consolas", 10))
         self.log.setMaximumHeight(120)
+        # 限制保留行数, 避免长时间批量拨打时日志无限增长占用内存
+        self.log.setMaximumBlockCount(2000)
         lg.addWidget(self.log)
         self.chk_detail = QCheckBox("显示详细日志 (含 URC / AT 命令)")
         self.chk_detail.setChecked(False)
