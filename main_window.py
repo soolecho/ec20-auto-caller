@@ -14,7 +14,7 @@ from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QTextCursor, QIcon, QPixmap, QPainter, QColor, QBrush
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QComboBox, QPushButton,
-    QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QFileDialog,
+    QLineEdit, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox, QCheckBox, QFileDialog,
     QMessageBox, QGroupBox, QVBoxLayout, QHBoxLayout, QGridLayout,
     QProgressBar, QSplitter, QFrame, QSystemTrayIcon, QMenu,
     QTableWidget, QTableWidgetItem, QHeaderView,
@@ -353,7 +353,7 @@ class MainWindow(QMainWindow):
         # --- 精简日志（默认只显示状态，可勾选看全部） ---
         log_group = QGroupBox("状态日志")
         lg = QVBoxLayout(log_group)
-        self.log = QTextEdit()
+        self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setFont(QFont("Consolas", 10))
         self.log.setMaximumHeight(120)
@@ -375,7 +375,7 @@ class MainWindow(QMainWindow):
             detail_on = bool(getattr(self, "chk_detail", None)
                              and self.chk_detail.isChecked())
             if detail_on or any(k in msg for k in LOG_KEYWORDS):
-                self.log.append(msg)
+                self.log.appendPlainText(msg)
                 self.log.moveCursor(QTextCursor.MoveOperation.End)
         else:
             self.log_sig.emit(msg)
