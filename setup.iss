@@ -4,7 +4,7 @@
 #define AppName "EC20 自动拨号语音播报工具 By春风予Lu"
 #define AppVersion "1.0.0"
 #define AppPublisher "春风予Lu"
-#define AppExeName "main.exe"
+#define AppExeName "EC20_Caller.exe"
 #define AppIcon "app.ico"
 
 [Setup]
