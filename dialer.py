@@ -179,6 +179,11 @@ class DialerWorker(QThread):
                 except Exception as exc:
                     play_result = f"错误: {exc}"
                 self._log(f"  语音播放结果: {play_result}")
+                # 播放异常/不完整要显式标记, 避免结果表只显示"已挂断"掩盖问题
+                if play_result.startswith("错误"):
+                    self._log("  ⚠ [检测] 语音播放失败, 对方可能未听到语音")
+                elif play_result == "不完整":
+                    self._log("  ⚠ [检测] 语音播放不完整, 请检查音频文件或通话时长设置")
 
                 # 5) 停止监控并挂断 (无论如何都必须挂断, 否则电话一直通着)
                 if self._monitor:
@@ -196,6 +201,11 @@ class DialerWorker(QThread):
                     result = "用户停止"
                 else:
                     result = f"已挂断(通话{self.call_duration:.0f}秒)"
+                # 播放异常标记进结果表, 让问题一眼可见
+                if play_result.startswith("错误"):
+                    result += " ⚠播放失败"
+                elif play_result == "不完整":
+                    result += " ⚠播放不完整"
 
                 self.result_sig.emit(number, result)
                 self._log(f"  {result}")
