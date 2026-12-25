@@ -7,7 +7,7 @@
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QFrame, QLabel, QProgressBar,
+    QApplication, QWidget, QFrame, QLabel, QProgressBar, QPushButton,
     QVBoxLayout, QHBoxLayout,
 )
 
@@ -43,6 +43,13 @@ class ProgressCard(QWidget):
         top.addWidget(self.title)
         top.addStretch(1)
         top.addWidget(self.counter)
+        # 随时可点 X 关掉卡片 (运行中不挡视野 / 完成提醒可提前关闭)
+        self.btn_close = QPushButton("×")
+        self.btn_close.setObjectName("close_btn")
+        self.btn_close.setFixedSize(22, 22)
+        self.btn_close.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
+        self.btn_close.clicked.connect(self.hide_card)
+        top.addWidget(self.btn_close)
         root.addLayout(top)
 
         self.status = QLabel("就绪")
@@ -93,6 +100,11 @@ class ProgressCard(QWidget):
                 QLabel#status { color: #f2f4f6; font-size: 15px; font-weight: bold; }
                 QLabel#number { color: #b8c2cc; font-size: 12px; }
                 QLabel#result { color: #7fd7a3; font-size: 12px; }
+                QPushButton#close_btn {
+                    color: #9aa5b0; background: transparent;
+                    border: none; border-radius: 5px; font-size: 16px;
+                }
+                QPushButton#close_btn:hover { background: #3a424b; color: #ffffff; }
                 QProgressBar {
                     background: #39414a; border: none; border-radius: 4px;
                 }
@@ -110,6 +122,11 @@ class ProgressCard(QWidget):
                 QLabel#status { color: #1d2b38; font-size: 15px; font-weight: bold; }
                 QLabel#number { color: #52606d; font-size: 12px; }
                 QLabel#result { color: #25834c; font-size: 12px; }
+                QPushButton#close_btn {
+                    color: #8a96a3; background: transparent;
+                    border: none; border-radius: 5px; font-size: 16px;
+                }
+                QPushButton#close_btn:hover { background: #eef2f6; color: #1d2b38; }
                 QProgressBar {
                     background: #e8edf2; border: none; border-radius: 4px;
                 }
@@ -134,6 +151,7 @@ class ProgressCard(QWidget):
         self.status.setText("准备拨打...")
         self.number.setText("")
         self.result.setText("")
+        self.btn_close.show()
         self._place()
         self.show()
         self.raise_()
@@ -155,6 +173,12 @@ class ProgressCard(QWidget):
         self.status.setText("任务完成")
         self.number.setText("")
         self.result.setText(text)
+        # 即使运行中曾被 X 关掉, 完成时也重新弹出提醒;
+        # 默认 auto_hide_ms 后自动隐藏, 也可随时点 X 提前关掉
+        self.btn_close.show()
+        self._place()
+        self.show()
+        self.raise_()
         self._timer.start(auto_hide_ms)
 
     def hide_card(self) -> None:
@@ -163,10 +187,15 @@ class ProgressCard(QWidget):
 
     # ------------------------------------------------------------ 交互
     def mousePressEvent(self, event) -> None:
+        # 点 X 时只关卡片, 不要顺带弹出主窗口
+        if self.btn_close.geometry().contains(event.position().toPoint()):
+            self.hide_card()
+            return
         if self.click_cb:
             self.click_cb()
         super().mousePressEvent(event)
 
     def enterEvent(self, event) -> None:
-        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        if not self.btn_close.underMouse():
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         super().enterEvent(event)
