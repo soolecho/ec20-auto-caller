@@ -155,8 +155,8 @@ class MainWindow(QMainWindow):
         self.tray.setToolTip(APP_TITLE)
 
         menu = QMenu()
-        self.act_show = menu.addAction("显示 / 隐藏窗口")
-        self.act_show.triggered.connect(self._toggle_window)
+        self.act_show = menu.addAction("显示窗口")
+        self.act_show.triggered.connect(self.show_window)
         menu.addSeparator()
         self.act_start = menu.addAction("开始拨打")
         self.act_start.triggered.connect(self.start_calling)
@@ -180,20 +180,25 @@ class MainWindow(QMainWindow):
         )
 
     def _on_tray_activated(self, reason) -> None:
-        """托盘图标交互：双击显示窗口。"""
-        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self._toggle_window()
-        elif reason == QSystemTrayIcon.ActivationReason.Trigger:
-            # 单击时也切换, 更符合直觉
-            self._toggle_window()
+        """托盘图标交互：单击/双击都把后台窗口弹到前台。"""
+        if reason in (QSystemTrayIcon.ActivationReason.DoubleClick,
+                      QSystemTrayIcon.ActivationReason.Trigger):
+            self.show_window()
+
+    def show_window(self) -> None:
+        """显示并置前主窗口 (托盘点击 / 再次启动程序唤醒)。"""
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
 
     def _toggle_window(self) -> None:
         if self.isVisible():
             self.hide()
         else:
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            self.show_window()
 
     def quit_app(self) -> None:
         """真正退出：保存设置、停止任务、关闭串口、退出应用。"""
@@ -856,8 +861,18 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    from single_instance import SingleInstance
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    window = None
+
+    def _wake_existing():
+        if window is not None:
+            window.show_window()
+
+    lock = SingleInstance(on_activate=_wake_existing)
+    if not lock.acquire():
+        return
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
